@@ -1,0 +1,200 @@
+================================================================
+  Cooking CV — 手部动作识别系统  版本迭代说明
+  最后更新：2026-05-23
+================================================================
+
+本文档记录各版本的模型方法、技术架构及迭代思路，供后续开发参考。
+
+----------------------------------------------------------------
+  初始版本（Cooking_CV - 1.0）
+  路径：E:\Cooking_CV - 1.0
+----------------------------------------------------------------
+
+【目标】
+验证"通过摄像头实时捕捉手部动作控制做饭游戏"的技术可行性。
+
+【模型架构】
+提供两种可选模型：
+
+1. 主模型：ResNet50（迁移学习）
+   - 骨干网络：torchvision.models.resnet50（ImageNet 预训练权重）
+   - 修改最终全连接层为自定义分类头：
+       Linear(2048 → 512) → ReLU → Dropout(0.5) → Linear(512 → 5)
+   - 输入：单帧手部图像 (3×224×224)
+   - 输出：5 类动作 logits
+
+2. 备选模型：SimpleCNN（从零训练）
+   - 4 层卷积块：Conv2d → ReLU → MaxPool
+     通道数依次为：3→32→64→128→256
+   - 全连接头：Linear(256×14×14 → 512) → ReLU → Dropout(0.5) → Linear(512 → 5)
+   - 输入：单帧手部图像 (3×224×224)
+
+【手部检测】
+   - MediaPipe Hands：实时检测手部关键点，提取手部区域图像作为模型输入
+
+【训练策略】
+   - 损失函数：CrossEntropyLoss
+   - 优化器：Adam（lr=0.001）
+   - 学习率调度：无（固定学习率）
+   - Epoch：50
+   - Batch Size：32
+   - 数据类型：静态图片（每类采集 100 张，验证 50 张）
+
+【局限性】
+   - 仅处理单帧图像，无时序建模
+   - ResNet50 参数量大，推理较慢
+   - 固定学习率，收敛效率有限
+   - 不支持视频数据输入
+
+【可识别动作】
+   cutting（切菜）/ plating（装盘）/ seasoning（放调料）
+   wok_toss（颠勺）/ grabbing（抓取）
+
+----------------------------------------------------------------
+  2.0 版本（Cooking_CV2.0）
+  路径：E:\Cooking_CV2.0
+----------------------------------------------------------------
+
+【目标】
+解决 1.0 版本无法处理时序信息的问题，引入视频级建模，提升动作识别精度。
+
+【模型架构】EfficientNet-B2 + Temporal Transformer
+
+  ┌─ 输入：视频 Clip (B, C, T, H, W)，T=16 帧，H=W=224
+  │
+  ├─ [骨干] EfficientNet-B2（ImageNet 预训练）
+  │     - 去掉原分类头，仅保留 features 部分
+  │     - AdaptiveAvgPool2d(1) → 每帧特征 1408 维
+  │     - 前 4 个 Block 参数冻结（保留浅层通用特征）
+  │
+  ├─ [投影] Linear(1408→256) → LayerNorm → GELU → Dropout
+  │
+  ├─ [位置编码] 正弦位置编码（SinePosEnc，支持最长 64 帧）
+  │
+  ├─ [时序建模] Transformer Encoder
+  │     - 4 层 TransformerEncoderLayer
+  │     - d_model=256，nhead=8，dim_feedforward=1024
+  │     - activation=GELU，Pre-LN（norm_first=True）
+  │     - 时序平均池化 (mean over T)
+  │
+  └─ [分类头] LayerNorm → Dropout(0.4) → Linear(256→128) → GELU
+              → Dropout(0.2) → Linear(128→5)
+
+【训练策略】
+   - 损失函数：LabelSmoothingCrossEntropy（label_smoothing=0.15）
+   - 优化器：AdamW，分层学习率（骨干 lr×0.1，头部 lr=1e-4）
+   - 学习率调度：OneCycleLR（余弦退火，warm-up 10%）
+   - 梯度裁剪：max_norm=1.0
+   - 混合精度训练：AMP（bfloat16，充分利用 RTX 5070 Ti Tensor Core）
+   - 数据增强：MixUp（alpha=0.3，在 GPU 端执行，前 5 epoch 关闭）
+   - Early Stopping：patience=25
+   - Epoch：80，Batch Size：8（每批含 16 帧 Clip）
+   - 数据类型：视频（每类采集多段，数据加载时重复采样 6×扩充）
+
+【相比 1.0 的改进】
+   ✅ 引入时序建模（Transformer），从"单帧分类"升级为"视频片段分类"
+   ✅ EfficientNet-B2 比 ResNet50 参数更少、精度/速度比更优
+   ✅ 混合精度 + OneCycleLR 大幅加速训练收敛
+   ✅ MixUp + LabelSmoothing 有效对抗小样本过拟合
+   ✅ 分层学习率保护预训练骨干参数
+
+【局限性】
+   - 仍依赖纯图像特征，未利用手部关键点的结构化信息
+   - EfficientNet-B2 约 8M 参数，推理速度约 30ms/帧
+   - 对背景复杂、遮挡等情况鲁棒性有限
+
+----------------------------------------------------------------
+  当前版本（Cooking_CV / Hybrid 模型）
+  路径：E:\Cooking_CV
+----------------------------------------------------------------
+
+【目标】
+在保持高精度的同时提升推理速度与鲁棒性，引入 MediaPipe 关键点作为结构化输入，
+构建"图像视觉 + 手部关键点"双流融合混合模型。
+
+【模型架构】Hybrid：MediaPipe 关键点编码器 + 轻量 CNN + Transformer 时序融合
+（主模型：SimpleHybridModel；备选含 LSTM 的 HybridHandPoseModel）
+
+  ┌─ 输入 A：手部关键点序列 (B, T, 63)
+  │           = T帧 × 21关键点 × 3坐标（MediaPipe 输出）
+  │
+  │   HandPoseEncoder（MLP）
+  │     Linear(63→128) → LayerNorm → GELU → Dropout(0.2)
+  │     Linear(128→128) → LayerNorm → GELU → Dropout(0.1)
+  │     Linear(128→128) → 输出 (B, T, 128)
+  │
+  ├─ 输入 B：手部图像序列 (B, T, 3, 224, 224)
+  │
+  │   LightweightVisualEncoder（轻量 CNN）
+  │     Block1: Conv(3→32,s2) → BN → GELU → MaxPool  → 56×56
+  │     Block2: Conv(32→64,s2) → BN → GELU → MaxPool → 14×14
+  │     Block3: Conv(64→128,s2) → BN → GELU → MaxPool → 3×3
+  │     Block4: Conv(128→256,s2) → BN → GELU → AdaptivePool
+  │     Linear(256→128) → LayerNorm → GELU → 输出 (B, T, 128)
+  │
+  ├─ 特征拼接：Concat([pose_feat, visual_feat]) → (B, T, 256)
+  │
+  ├─ 位置编码：正弦位置编码
+  │
+  ├─ [时序建模] Transformer Encoder
+  │     2 层 TransformerEncoderLayer
+  │     d_model=256，nhead=4，dim_feedforward=512
+  │     activation=GELU，Pre-LN（norm_first=True）
+  │     Mean Pooling → (B, 256)
+  │
+  └─ [分类头] LayerNorm → Dropout(0.3) → Linear(256→128) → GELU
+              → Dropout(0.15) → Linear(128→5)
+
+  【备选 HybridHandPoseModel（含 LSTM）】
+    时序融合模块替换为双向 LSTM + Attention：
+    BiLSTM(input=128, hidden=128, layers=2) → Attention加权池化 → 分类头
+
+【手部检测】
+   - MediaPipe HandLandmarker（新版 Task API）
+   - 同时保存裁剪手部图像与 21 关键点坐标（.npz 格式）
+   - 数据文件结构：image (T,224,224,3) + landmarks (T,21,3) + label
+
+【训练策略】
+   - 损失函数：LabelSmoothingCrossEntropy（label_smoothing=0.1）
+   - 优化器：AdamW（lr=1e-4，weight_decay=1e-4）
+   - 学习率调度：CosineAnnealingLR（eta_min=1e-6）
+   - Epoch：80，Batch Size：8
+   - 数据类型：视频（.npz 多模态序列文件）
+
+【与 2.0 版本对比】
+   模型特性              EfficientNet-B2(2.0)    Hybrid（当前）
+   ────────────────────────────────────────────────────────
+   输入模态              仅图像                  图像 + 关键点
+   骨干参数量            ~8M                     ~2M
+   推理速度              ~30ms/帧                ~15ms/帧（GPU）
+   关键点利用            无                      ✅ MediaPipe 21点
+   抗干扰鲁棒性          一般                    强（关键点不受背景影响）
+   小样本适应能力        一般                    强（参数少，不易过拟合）
+   无 GPU 可用性         弱                      ✅ 可纯 CPU 运行
+
+【相比 2.0 的改进】
+   ✅ 引入手部关键点结构化信息，双流特征融合
+   ✅ 参数量从 8M 降至 2M，推理速度提升 2× 以上
+   ✅ 增加 MediaPipe 新版 Task API 支持（.task 模型文件）
+   ✅ 数据格式升级为多模态 .npz，图像与关键点同步保存
+   ✅ 支持 CPU 推理，降低硬件门槛
+
+【可识别动作（三版保持一致）】
+   cutting（切菜）/ plating（装盘）/ seasoning（放调料）
+   wok_toss（颠勺）/ grabbing（抓取）
+
+================================================================
+  技术演进总结
+================================================================
+
+版本          主要模型方法                     时序建模         输入类型
+──────────────────────────────────────────────────────────────
+1.0         ResNet50 迁移学习 / SimpleCNN       无（单帧）       静态图片
+2.0         EfficientNet-B2 + Transformer       ✅ 4层TF         视频 Clip
+当前         轻量CNN + 关键点MLP + Transformer   ✅ 2层TF         视频 + 关键点
+
+核心演进方向：
+  单帧图像分类 → 视频时序建模 → 多模态（视觉+关键点）融合
+  大模型迁移   → 高效骨干     → 轻量双流混合架构
+
+================================================================
